@@ -216,11 +216,11 @@ def train_llm(
                     )
 
             generate_and_print_sample(model, tokenizer, start_context, device)
-        if save_path:
-            torch.save(model.state_dict(), save_path)
     finally:
         if mlflow_experiment_name:
             mlflow.end_run()
+        if save_path:
+            torch.save(model.state_dict(), save_path)
     return track_train_loss, track_val_loss, track_tokens_seen, track_lrs
 
 

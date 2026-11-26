@@ -36,8 +36,8 @@ def main() -> None:
     optimizer = torch.optim.AdamW(model.parameters(), lr=5e-5, weight_decay=0.1)
     tokenizer = tiktoken.get_encoding("gpt2")
 
-    train_dataloader = create_streaming_dataloader(DATASET_NAME, max_length=256, stride=512, batch_size=8)
-    valid_dataloader = create_streaming_dataloader(DATASET_NAME, max_length=256, stride=512, batch_size=8, train_set=False)
+    train_dataloader = create_streaming_dataloader(DATASET_NAME, max_length=256, stride=512, batch_size=16)
+    valid_dataloader = create_streaming_dataloader(DATASET_NAME, max_length=256, stride=512, batch_size=16, train_set=False)
 
     track_train_loss, track_val_loss, track_tokens_seen, track_lrs = train_llm(
         model=model,

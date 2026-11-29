@@ -1,43 +1,114 @@
-import sys
+import argparse
 import os
+import sys
 from dotenv import load_dotenv
-import torch
 import tiktoken
+import torch
+from google.cloud import storage
 
-sys.path.append(os.path.abspath(os.path.join('.')))
+sys.path.append(os.path.abspath(os.path.join(".")))
 
 load_dotenv()
 
-from src.pretraining import create_streaming_dataloader
-from src.pretraining import train_llm
 from src.gpt import GPTModel
+from src.pretraining import create_streaming_dataloader, train_llm
 
-MODEL_SAVE_PATH = "data/models/tinystories_model.pth"
-GPT_CONFIG_124M = {
-    "vocab_size": 50257,
-    "context_length": 256,
-    "emb_dim": 768,
-    "n_heads": 12,
-    "n_layers": 12,
-    "qkv_bias": False,
-    "drop_rate_mha": 0.1,
-    "drop_rate_shortcut": 0.1,
-    "drop_rate_embedding": 0.1
-}
-START_CONTEXT = "Every effort moves you"
-DATASET_NAME = "roneneldan/TinyStories"
-EXPERIMENT_NAME = "pretrain_tinystories"
+DEFAULT_MODEL_SAVE_PATH = "data/models/tinystories_model.pth"
+DEFAULT_START_CONTEXT = "Every effort moves you"
+DEFAULT_DATASET_NAME = "roneneldan/TinyStories"
+DEFAULT_EXPERIMENT_NAME = "pretrain_tinystories"
+
+
+def upload_to_gcs(local_path: str, gcs_uri: str) -> None:
+    without_scheme = gcs_uri.replace("gs://", "", 1)
+    bucket_name, blob_name = without_scheme.split("/", 1)
+
+    client = storage.Client()
+    bucket = client.bucket(bucket_name)
+    blob = bucket.blob(blob_name)
+    blob.upload_from_filename(local_path)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Trening GPTModel na Vertex AI / CLI")
+
+    # Model parameters
+    parser.add_argument("--vocab-size", type=int, default=50257)
+    parser.add_argument("--context-length", type=int, default=256)
+    parser.add_argument("--emb-dim", type=int, default=768)
+    parser.add_argument("--n-heads", type=int, default=12)
+    parser.add_argument("--n-layers", type=int, default=12)
+    parser.add_argument("--qkv-bias", action="store_true", help="Włącza bias w QKV")
+    parser.add_argument("--drop-rate-mha", type=float, default=0.1)
+    parser.add_argument("--drop-rate-shortcut", type=float, default=0.1)
+    parser.add_argument("--drop-rate-embedding", type=float, default=0.1)
+    parser.add_argument("--seed", type=int, default=123)
+
+    # Data and dataloader
+    parser.add_argument("--dataset-name", type=str, default=DEFAULT_DATASET_NAME)
+    parser.add_argument("--max-length", type=int, default=256)
+    parser.add_argument("--stride", type=int, default=512)
+    parser.add_argument("--batch-size", type=int, default=16)
+
+    # Optimizer and learning rate scheduler
+    parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--weight-decay", type=float, default=0.1)
+    parser.add_argument("--num-epoch", type=int, default=1)
+    parser.add_argument("--warmup-steps", type=int, default=20)
+    parser.add_argument("--initial-warmup", type=float, default=0.000001)
+    parser.add_argument("--peak-lr", type=float, default=0.0001)
+
+    # Evaluation and saving
+    parser.add_argument("--start-context", type=str, default=DEFAULT_START_CONTEXT)
+    parser.add_argument("--eval-iter", type=int, default=50)
+    parser.add_argument("--eval-freq", type=int, default=100)
+    parser.add_argument("--save-path", type=str, default=DEFAULT_MODEL_SAVE_PATH)
+    parser.add_argument("--mlflow-experiment-name", type=str, default=DEFAULT_EXPERIMENT_NAME)
+
+    return parser.parse_args()
+
 
 def main() -> None:
-    torch.manual_seed(123)
-    model = GPTModel(GPT_CONFIG_124M)
+    args = parse_args()
+
+    torch.manual_seed(args.seed)
+
+    gpt_config_124m = {
+        "vocab_size": args.vocab_size,
+        "context_length": args.context_length,
+        "emb_dim": args.emb_dim,
+        "n_heads": args.n_heads,
+        "n_layers": args.n_layers,
+        "qkv_bias": args.qkv_bias,
+        "drop_rate_mha": args.drop_rate_mha,
+        "drop_rate_shortcut": args.drop_rate_shortcut,
+        "drop_rate_embedding": args.drop_rate_embedding,
+    }
+
+    model = GPTModel(gpt_config_124m)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=5e-5, weight_decay=0.1)
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+    )
     tokenizer = tiktoken.get_encoding("gpt2")
 
-    train_dataloader = create_streaming_dataloader(DATASET_NAME, max_length=256, stride=512, batch_size=16)
-    valid_dataloader = create_streaming_dataloader(DATASET_NAME, max_length=256, stride=512, batch_size=16, train_set=False)
+    train_dataloader = create_streaming_dataloader(
+        args.dataset_name,
+        max_length=args.max_length,
+        stride=args.stride,
+        batch_size=args.batch_size,
+    )
+    valid_dataloader = create_streaming_dataloader(
+        args.dataset_name,
+        max_length=args.max_length,
+        stride=args.stride,
+        batch_size=args.batch_size,
+        train_set=False,
+    )
 
     track_train_loss, track_val_loss, track_tokens_seen, track_lrs = train_llm(
         model=model,
@@ -45,17 +116,21 @@ def main() -> None:
         val_dataloader=valid_dataloader,
         optimizer=optimizer,
         device=device,
-        num_epoch=1,
-        start_context=START_CONTEXT,
-        warmup_steps=20,
+        num_epoch=args.num_epoch,
+        start_context=args.start_context,
+        warmup_steps=args.warmup_steps,
         tokenizer=tokenizer,
-        eval_iter=50,
-        eval_freq=100,
-        initial_warmup=0.000001,
-        peak_lr=0.0001,
-        save_path=MODEL_SAVE_PATH,
-        mlflow_experiment_name=EXPERIMENT_NAME,
+        eval_iter=args.eval_iter,
+        eval_freq=args.eval_freq,
+        initial_warmup=args.initial_warmup,
+        peak_lr=args.peak_lr,
+        save_path=args.save_path,
+        mlflow_experiment_name=args.mlflow_experiment_name,
     )
+
+    if args.gcs_output_uri:
+        upload_to_gcs(args.save_path, args.gcs_output_uri)
+
 
 if __name__ == "__main__":
     main()

@@ -57,6 +57,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warmup-steps", type=int, default=20)
     parser.add_argument("--initial-warmup", type=float, default=0.000001)
     parser.add_argument("--peak-lr", type=float, default=0.0001)
+    parser.add_argument("--amp", action="store_true", help="Enable Automatic Mixed Precision (AMP) training")
+    parser.add_argument("--grad-accum-steps", type=int, default=1)
+    parser.add_argument("--max_grad_norm", type=float, default=1.0)
 
     # Evaluation and saving
     parser.add_argument("--start-context", type=str, default=DEFAULT_START_CONTEXT)
@@ -126,6 +129,9 @@ def main() -> None:
         peak_lr=args.peak_lr,
         save_path=args.save_path,
         mlflow_experiment_name=args.mlflow_experiment_name,
+        amp=args.amp,
+        grad_accum_steps=args.grad_accum_steps,
+        max_grad_norm=args.max_grad_norm,
     )
 
     if args.gcs_output_uri:

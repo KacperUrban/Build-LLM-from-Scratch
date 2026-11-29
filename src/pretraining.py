@@ -148,9 +148,25 @@ def train_llm(
     warmup_steps=0,
     initial_warmup=0.0,
     peak_lr=0.001,
+    grad_accum_steps=1,
+    max_grad_norm=1.0,
     save_path=None,
     mlflow_experiment_name=None,
+    amp=False,
+    amp_dtype=torch.bfloat16,
 ):
+    if grad_accum_steps < 1:
+        raise ValueError("grad_accum_steps musi być >= 1")
+
+    use_amp = amp and device.type in ("cuda", "cpu")
+    use_scaler = use_amp and device.type == "cuda" and amp_dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+
+    track_train_loss, track_val_loss, track_tokens_seen, track_lrs = [], [], [], []
+    tokens_seen = 0
+    global_step = -1
+    lr_increment = (peak_lr - initial_warmup) / warmup_steps if warmup_steps > 0 else 0.0
+
     try:
         if mlflow_experiment_name:
             mlflow.set_experiment(mlflow_experiment_name)
@@ -162,58 +178,130 @@ def train_llm(
                     "warmup_steps": warmup_steps,
                     "initial_warmup": initial_warmup,
                     "peak_lr": peak_lr,
+                    "grad_accum_steps": grad_accum_steps,
+                    "max_grad_norm": max_grad_norm,
+                    "amp": amp,
+                    "amp_dtype": str(amp_dtype) if use_amp else "float32",
                 }
             )
-        track_train_loss, track_val_loss, track_tokens_seen, track_lrs = [], [], [], []
-        tokens_seen, global_step = 0, -1
-        lr_increment = (peak_lr - initial_warmup) / warmup_steps if warmup_steps > 0 else 0
-        for i in range(num_epoch):
+
+        for epoch in range(num_epoch):
             progress_bar = tqdm(
                 train_dataloader,
-                desc=f"Epoch {i+1}/{num_epoch}",
+                desc=f"Epoch {epoch+1}/{num_epoch}",
                 unit="batch",
                 leave=False,
             )
             model.train()
-            for input, target in progress_bar:
+            optimizer.zero_grad(set_to_none=True)
+            accum_counter = 0
+
+            for input_ids, target_ids in progress_bar:
+                accum_counter += 1
+                tokens_seen += input_ids.numel()
+
+                with torch.amp.autocast(
+                    device_type=device.type, dtype=amp_dtype, enabled=use_amp
+                ):
+                    loss = calc_loss_batch(input_ids, target_ids, model, device)
+                    scaled_loss = loss / grad_accum_steps
+
+                if use_scaler:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
+
+                # Update optimizer and learning rate after grad_accum_steps
+                if accum_counter % grad_accum_steps == 0:
+                    global_step += 1
+
+                    if global_step < warmup_steps:
+                        lr = initial_warmup + (global_step * lr_increment)
+                    else:
+                        lr = peak_lr
+
+                    for param_group in optimizer.param_groups:
+                        param_group["lr"] = lr
+                    track_lrs.append(lr)
+
+                    if use_scaler:
+                        if max_grad_norm is not None:
+                            scaler.unscale_(optimizer)
+                            torch.nn.utils.clip_grad_norm_(
+                                model.parameters(), max_grad_norm
+                            )
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        if max_grad_norm is not None:
+                            torch.nn.utils.clip_grad_norm_(
+                                model.parameters(), max_grad_norm
+                            )
+                        optimizer.step()
+
+                    optimizer.zero_grad(set_to_none=True)
+
+                    if global_step % eval_freq == 0:
+                        train_loss, val_loss = eval_model(
+                            train_dataloader, val_dataloader, model, device, eval_iter
+                        )
+                        track_train_loss.append(train_loss)
+                        track_val_loss.append(val_loss)
+                        track_tokens_seen.append(tokens_seen)
+
+                        if mlflow_experiment_name:
+                            mlflow.log_metrics(
+                                {
+                                    "train_loss": train_loss,
+                                    "val_loss": val_loss,
+                                    "tokens_seen": tokens_seen,
+                                    "train_perplexity": torch.exp(
+                                        torch.tensor(train_loss)
+                                    ).item(),
+                                    "val_perplexity": torch.exp(
+                                        torch.tensor(val_loss)
+                                    ).item(),
+                                    "lr": lr,
+                                },
+                                step=global_step,
+                            )
+
+                        print(f"Epoch: {epoch+1}, step: {global_step:06d}, lr: {lr}")
+                        print(f"Train loss: {train_loss:.3f}, Valid loss: {val_loss:.3f}")
+                        print(
+                            f"Training perplexity: {torch.exp(torch.tensor(train_loss)):.3f}, "
+                            f"Valid perplexity: {torch.exp(torch.tensor(val_loss)):.3f}"
+                        )
+
+            # Process remaining gradients if the last batch is not a multiple of grad_accum_steps
+            if accum_counter % grad_accum_steps != 0:
                 global_step += 1
+
                 if global_step < warmup_steps:
                     lr = initial_warmup + (global_step * lr_increment)
                 else:
                     lr = peak_lr
+
                 for param_group in optimizer.param_groups:
                     param_group["lr"] = lr
                 track_lrs.append(lr)
-                optimizer.zero_grad()
-                loss = calc_loss_batch(input, target, model, device)
-                loss.backward()
-                optimizer.step()
-                tokens_seen += input.numel()
 
-                if global_step % eval_freq == 0:
-                    train_loss, val_loss = eval_model(
-                        train_dataloader, val_dataloader, model, device, eval_iter
-                    )
-                    track_train_loss.append(train_loss)
-                    track_val_loss.append(val_loss)
-                    track_tokens_seen.append(tokens_seen)
-                    if mlflow_experiment_name:
-                        mlflow.log_metrics(
-                            {
-                                "train_loss": train_loss,
-                                "val_loss": val_loss,
-                                "tokens_seen": tokens_seen,
-                                "train_perplexity": torch.exp(torch.tensor(train_loss)).item(),
-                                "val_perplexity": torch.exp(torch.tensor(val_loss)).item(),
-                                "lr": lr,
-                            },
-                            step=global_step,
+                if use_scaler:
+                    if max_grad_norm is not None:
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), max_grad_norm
                         )
-                    print(f"Epoch: {i+1}, step: {global_step:06d}, lr: {lr}")
-                    print(f"Train loss: {train_loss:.3f}, Valid loss: {val_loss:.3f}")
-                    print(
-                        f"Training perplexity: {torch.exp(torch.tensor(train_loss)):.3f}, Valid perplexity: {torch.exp(torch.tensor(val_loss)):.3f}"
-                    )
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    if max_grad_norm is not None:
+                        torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), max_grad_norm
+                        )
+                    optimizer.step()
+
+                optimizer.zero_grad(set_to_none=True)
 
             generate_and_print_sample(model, tokenizer, start_context, device)
     finally:
@@ -221,6 +309,7 @@ def train_llm(
             mlflow.end_run()
         if save_path:
             torch.save(model.state_dict(), save_path)
+
     return track_train_loss, track_val_loss, track_tokens_seen, track_lrs
 
 

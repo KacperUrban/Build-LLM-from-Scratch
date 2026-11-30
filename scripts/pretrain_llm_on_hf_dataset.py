@@ -20,13 +20,21 @@ DEFAULT_EXPERIMENT_NAME = "pretrain_tinystories"
 
 
 def upload_to_gcs(local_path: str, gcs_uri: str) -> None:
-    without_scheme = gcs_uri.replace("gs://", "", 1)
-    bucket_name, blob_name = without_scheme.split("/", 1)
+    if not os.path.exists(local_path):
+        raise FileNotFoundError(f"Brak pliku lokalnego do wysłania na GCS: {local_path}")
+
+    without_scheme = gcs_uri.replace("gs://", "", 1).strip("/")
+    if "/" in without_scheme:
+        bucket_name, blob_name = without_scheme.split("/", 1)
+    else:
+        bucket_name = without_scheme
+        blob_name = os.path.basename(local_path)
 
     client = storage.Client()
     bucket = client.bucket(bucket_name)
     blob = bucket.blob(blob_name)
     blob.upload_from_filename(local_path)
+    print(f"Wysłano {local_path} -> gs://{bucket_name}/{blob_name}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -59,7 +67,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--peak-lr", type=float, default=0.0001)
     parser.add_argument("--amp", action="store_true", help="Enable Automatic Mixed Precision (AMP) training")
     parser.add_argument("--grad-accum-steps", type=int, default=1)
-    parser.add_argument("--max_grad_norm", type=float, default=1.0)
+    parser.add_argument("--max-grad-norm", type=float, default=1.0)
 
     # Evaluation and saving
     parser.add_argument("--start-context", type=str, default=DEFAULT_START_CONTEXT)
@@ -67,6 +75,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-freq", type=int, default=100)
     parser.add_argument("--save-path", type=str, default=DEFAULT_MODEL_SAVE_PATH)
     parser.add_argument("--mlflow-experiment-name", type=str, default=DEFAULT_EXPERIMENT_NAME)
+    parser.add_argument("--gcs-output-uri", type=str, default=None)
 
     return parser.parse_args()
 

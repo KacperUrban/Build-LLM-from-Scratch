@@ -1,4 +1,4 @@
-FROM pytorch-2-9-cu129-ubuntu-2404-nvidia-580
+FROM pytorch/pytorch:2.9.0-cuda12.6-cudnn9-runtime
 
 WORKDIR /app
 COPY req.txt .

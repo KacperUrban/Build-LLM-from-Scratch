@@ -1,0 +1,23 @@
+workerPoolSpecs:
+  - machineSpec:
+      machineType: g2-standard-4
+      acceleratorType: NVIDIA_L4
+      acceleratorCount: 1
+    replicaCount: 1
+    containerSpec:
+      imageUri: europe-west1-docker.pkg.dev/pretraining-slm/mlrepo/pretrainer:v1
+      args:
+        - "--context-length=512"
+        - "--max-length=512"
+        - "--stride=512"
+        - "--batch-size=16"
+        - "--grad-accum-steps=2"
+        - "--amp"
+        - "--warmup-steps=150"
+        - "--initial-warmup=0.000001"
+        - "--peak-lr=0.0003"
+        - "--eval-iter=20"
+        - "--eval-freq=250"
+        - "--num-epoch=1"
+        - "--save-path=data/models/tinystories_model.pth"
+        - "--gcs-output-uri=gs://model_registry_slm_pretraining/tinystories/tinystories_model.pth"

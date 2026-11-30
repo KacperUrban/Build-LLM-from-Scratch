@@ -4,12 +4,15 @@ import sys
 from dotenv import load_dotenv
 import tiktoken
 import torch
+from torch.nn.parallel import DistributedDataParallel as DDP
+import torch.distributed as dist
 from google.cloud import storage
 
 sys.path.append(os.path.abspath(os.path.join(".")))
 
 load_dotenv()
 
+from src.ddp_utils import cleanup_distributed, init_distributed
 from src.gpt import GPTModel
 from src.pretraining import create_streaming_dataloader, train_llm
 
@@ -82,9 +85,6 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-
-    torch.manual_seed(args.seed)
-
     gpt_config_124m = {
         "vocab_size": args.vocab_size,
         "context_length": args.context_length,
@@ -96,55 +96,72 @@ def main() -> None:
         "drop_rate_shortcut": args.drop_rate_shortcut,
         "drop_rate_embedding": args.drop_rate_embedding,
     }
+    try:
+        is_ddp, rank, local_rank, world_size, device = init_distributed()
+        is_main = rank == 0
+        
+        torch.manual_seed(args.seed + rank)
 
-    model = GPTModel(gpt_config_124m)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model.to(device)
+        model = GPTModel(gpt_config_124m).to(device)
 
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=args.lr,
-        weight_decay=args.weight_decay,
-    )
-    tokenizer = tiktoken.get_encoding("gpt2")
+        if is_ddp:
+            model = DDP(model, device_ids=[local_rank], output_device=local_rank)
 
-    train_dataloader = create_streaming_dataloader(
-        args.dataset_name,
-        max_length=args.max_length,
-        stride=args.stride,
-        batch_size=args.batch_size,
-    )
-    valid_dataloader = create_streaming_dataloader(
-        args.dataset_name,
-        max_length=args.max_length,
-        stride=args.stride,
-        batch_size=args.batch_size,
-        train_set=False,
-    )
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+        )
+        tokenizer = tiktoken.get_encoding("gpt2")
 
-    track_train_loss, track_val_loss, track_tokens_seen, track_lrs = train_llm(
-        model=model,
-        train_dataloader=train_dataloader,
-        val_dataloader=valid_dataloader,
-        optimizer=optimizer,
-        device=device,
-        num_epoch=args.num_epoch,
-        start_context=args.start_context,
-        warmup_steps=args.warmup_steps,
-        tokenizer=tokenizer,
-        eval_iter=args.eval_iter,
-        eval_freq=args.eval_freq,
-        initial_warmup=args.initial_warmup,
-        peak_lr=args.peak_lr,
-        save_path=args.save_path,
-        mlflow_experiment_name=args.mlflow_experiment_name,
-        amp=args.amp,
-        grad_accum_steps=args.grad_accum_steps,
-        max_grad_norm=args.max_grad_norm,
-    )
+        train_dataloader = create_streaming_dataloader(
+            args.dataset_name,
+            max_length=args.max_length,
+            stride=args.stride,
+            batch_size=args.batch_size,
+            world_size=world_size,
+            rank=rank,
+        )
+        valid_dataloader = create_streaming_dataloader(
+            args.dataset_name,
+            max_length=args.max_length,
+            stride=args.stride,
+            batch_size=args.batch_size,
+            train_set=False,
+            world_size=world_size,
+            rank=rank,
+        )
 
-    if args.gcs_output_uri:
-        upload_to_gcs(args.save_path, args.gcs_output_uri)
+        track_train_loss, track_val_loss, track_tokens_seen, track_lrs = train_llm(
+            model=model,
+            train_dataloader=train_dataloader,
+            val_dataloader=valid_dataloader,
+            optimizer=optimizer,
+            device=device,
+            num_epoch=args.num_epoch,
+            start_context=args.start_context,
+            warmup_steps=args.warmup_steps,
+            tokenizer=tokenizer,
+            eval_iter=args.eval_iter,
+            eval_freq=args.eval_freq,
+            initial_warmup=args.initial_warmup,
+            peak_lr=args.peak_lr,
+            save_path=args.save_path if is_main else None,
+            mlflow_experiment_name=args.mlflow_experiment_name if is_main else None,
+            amp=args.amp,
+            grad_accum_steps=args.grad_accum_steps,
+            max_grad_norm=args.max_grad_norm,
+            world_size=world_size,
+            rank=rank,
+        )
+
+        if is_ddp:
+            dist.barrier()  # Synchronize all processes before cleanup
+
+        if is_main and args.gcs_output_uri:
+            upload_to_gcs(args.save_path, args.gcs_output_uri)
+    finally:
+        cleanup_distributed(is_ddp)
 
 
 if __name__ == "__main__":

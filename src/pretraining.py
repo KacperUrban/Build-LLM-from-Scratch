@@ -154,9 +154,10 @@ def _optimizer_step(
     peak_lr: float,
     lr_increment: float,
     track_lrs: list,
+    rank: int = 0,
 ) -> int:
     global_step += 1
-
+    print(f"[rank {rank}] opt step {global_step}: before lr/unscale", flush=True)
     if global_step < warmup_steps:
         lr = initial_warmup + (global_step * lr_increment)
     else:
@@ -178,6 +179,7 @@ def _optimizer_step(
         optimizer.step()
 
     optimizer.zero_grad(set_to_none=True)
+    print(f"[rank {rank}] opt step {global_step}: after step", flush=True)
     return global_step
 
 
@@ -250,7 +252,10 @@ def train_llm(
             optimizer.zero_grad(set_to_none=True)
             accum_counter = 0
 
+            print(f"[rank {rank}] starting epoch {epoch+1} loop", flush=True)
             for input_ids, target_ids in progress_bar:
+                accum_counter += 1
+                print(f"[rank {rank}] got batch accum={accum_counter} step={global_step}", flush=True)
                 accum_counter += 1
                 tokens_seen += input_ids.numel() * world_size
                 print(f"[rank {rank}] got batch accum={accum_counter} step={global_step}", flush=True)

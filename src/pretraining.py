@@ -253,6 +253,7 @@ def train_llm(
             for input_ids, target_ids in progress_bar:
                 accum_counter += 1
                 tokens_seen += input_ids.numel() * world_size
+                print(f"[rank {rank}] got batch accum={accum_counter} step={global_step}", flush=True)
 
                 is_sync_step = (accum_counter % grad_accum_steps == 0)
                 sync_context = (
@@ -274,6 +275,7 @@ def train_llm(
                         scaled_loss.backward()
 
                 if is_sync_step:
+                    print(f"[rank {rank}] before opt step (current global_step={global_step})", flush=True)
                     global_step = _optimizer_step(
                         model=model,
                         optimizer=optimizer,
@@ -287,14 +289,14 @@ def train_llm(
                         lr_increment=lr_increment,
                         track_lrs=track_lrs,
                     )
+                    print(f"[rank {rank}] after opt step (new global_step={global_step})", flush=True)
 
                     if global_step % eval_freq == 0:
+                        print(f"[rank {rank}] entering eval_model at step={global_step}", flush=True)
                         train_loss, val_loss = eval_model(
                             train_dataloader, val_dataloader, model, device, eval_iter
                         )
-                        track_train_loss.append(train_loss)
-                        track_val_loss.append(val_loss)
-                        track_tokens_seen.append(tokens_seen)
+                        print(f"[rank {rank}] exiting eval_model at step={global_step}", flush=True)
 
                         if is_main:
                             lr = track_lrs[-1]

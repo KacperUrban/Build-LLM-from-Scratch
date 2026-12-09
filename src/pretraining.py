@@ -76,8 +76,19 @@ def create_streaming_dataloader(
     dataset = load_dataset(dataset_name, streaming=True)
     split = dataset["train"] if train_set else dataset["validation"]
 
+
+    print(
+        f"[Rank {rank}] "
+        f"num_shards={split.num_shards}"
+    )
+
     if world_size > 1:
-        split = split.shard(num_shards=world_size, index=rank)
+        split = split.shard(num_shards=world_size, index=rank, contiguous=False)
+
+    print(
+        f"[Rank {rank}] "
+        f"after shard: num_shards={split.num_shards}"
+    )
 
     if train_set:
         split = split.shuffle(seed=seed, buffer_size=10_000)
@@ -254,8 +265,10 @@ def train_llm(
 
             print(f"[rank {rank}] starting epoch {epoch+1} loop", flush=True)
             for input_ids, target_ids in progress_bar:
-                accum_counter += 1
-                print(f"[rank {rank}] got batch accum={accum_counter} step={global_step}", flush=True)
+                print(
+                    f"[Rank {rank}] "
+                    f"batch shape: {input_ids.shape}"
+                    )
                 accum_counter += 1
                 tokens_seen += input_ids.numel() * world_size
                 print(f"[rank {rank}] got batch accum={accum_counter} step={global_step}", flush=True)

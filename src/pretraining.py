@@ -33,29 +33,30 @@ class GPTDatasetV1(Dataset):
 
 
 class IterableGPTDataset(IterableDataset):
-    def __init__(
-        self, dataset, tokenizer, max_length, stride=None, eos_token="<|endoftext|>"
-    ):
+    def __init__(self, dataset, tokenizer, max_length, stride=None,
+                 eos_token="<|endoftext|>", rank=0, world_size=1):
         self.dataset = dataset
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.stride = stride if stride is not None else max_length
         self.eos_token = eos_token
+        self.rank = rank
+        self.world_size = world_size
 
     def __iter__(self):
         buffer = []
-
-        for item in self.dataset:
+        for idx, item in enumerate(self.dataset):
+            if idx % self.world_size != self.rank:
+                continue
             text = item["text"] + f" {self.eos_token} "
-            token_ids = self.tokenizer.encode(text, allowed_special={self.eos_token})
-            buffer.extend(token_ids)
-
+            buffer.extend(
+                self.tokenizer.encode(text, allowed_special={self.eos_token})
+            )
             while len(buffer) >= self.max_length + 1:
-                input_tokens = buffer[: self.max_length]
-                target_tokens = buffer[1 : self.max_length + 1]
-
-                yield torch.tensor(input_tokens), torch.tensor(target_tokens)
-
+                yield (
+                    torch.tensor(buffer[: self.max_length]),
+                    torch.tensor(buffer[1 : self.max_length + 1]),
+                )
                 buffer = buffer[self.stride :]
 
 
@@ -76,25 +77,11 @@ def create_streaming_dataloader(
     dataset = load_dataset(dataset_name, streaming=True)
     split = dataset["train"] if train_set else dataset["validation"]
 
-
-    print(
-        f"[Rank {rank}] "
-        f"num_shards={split.num_shards}"
-    )
-
-    if world_size > 1:
-        split = split.shard(num_shards=world_size, index=rank, contiguous=False)
-
-    print(
-        f"[Rank {rank}] "
-        f"after shard: num_shards={split.num_shards}"
-    )
-
     if train_set:
         split = split.shuffle(seed=seed, buffer_size=10_000)
 
     streaming_dataset = IterableGPTDataset(
-        dataset=split, tokenizer=tokenizer, max_length=max_length, stride=stride
+        dataset=split, tokenizer=tokenizer, max_length=max_length, stride=stride, rank=rank, world_size=world_size
     )
     return DataLoader(
         streaming_dataset,
@@ -306,6 +293,7 @@ def train_llm(
                         peak_lr=peak_lr,
                         lr_increment=lr_increment,
                         track_lrs=track_lrs,
+                        rank=rank,
                     )
                     print(f"[rank {rank}] after opt step (new global_step={global_step})", flush=True)
 
@@ -343,19 +331,12 @@ def train_llm(
                             )
 
             if accum_counter % grad_accum_steps != 0:
-                global_step = _optimizer_step(
-                    model=model,
-                    optimizer=optimizer,
-                    scaler=scaler,
-                    use_scaler=use_scaler,
-                    max_grad_norm=max_grad_norm,
-                    global_step=global_step,
-                    warmup_steps=warmup_steps,
-                    initial_warmup=initial_warmup,
-                    peak_lr=peak_lr,
-                    lr_increment=lr_increment,
-                    track_lrs=track_lrs,
+                print(
+                    f"[Rank {rank}] dropping incomplete accumulation: "
+                    f"{accum_counter % grad_accum_steps} batches",
+                    flush=True
                 )
+                optimizer.zero_grad(set_to_none=True)
 
             if is_main:
                 generate_and_print_sample(raw_model, tokenizer, start_context, device)

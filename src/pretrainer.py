@@ -79,6 +79,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--save-path", type=str, default=DEFAULT_MODEL_SAVE_PATH)
     parser.add_argument("--mlflow-experiment-name", type=str, default=DEFAULT_EXPERIMENT_NAME)
     parser.add_argument("--gcs-output-uri", type=str, default=None)
+    parser.add_argument("--hf-repo", type=str, default=None)
 
     return parser.parse_args()
 
@@ -132,7 +133,7 @@ def main() -> None:
             rank=rank,
         )
 
-        track_train_loss, track_val_loss, track_tokens_seen, track_lrs = train_llm(
+        _, _, _, _ = train_llm(
             model=model,
             train_dataloader=train_dataloader,
             val_dataloader=valid_dataloader,
@@ -153,6 +154,7 @@ def main() -> None:
             max_grad_norm=args.max_grad_norm,
             world_size=world_size,
             rank=rank,
+            hf_repo=args.hf_repo if is_main else None,
         )
 
         if is_ddp:

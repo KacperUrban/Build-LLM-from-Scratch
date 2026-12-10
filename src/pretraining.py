@@ -1,10 +1,12 @@
 from contextlib import nullcontext
+import os
 
 from src.text_generation import (
     generate_simple_text,
     text_to_tokens_ids,
     tokens_ids_to_text,
 )
+from src.hf_conn import CheckpointUploader, load_checkpoint
 import tiktoken
 import torch
 from torch.utils.data import Dataset, DataLoader, IterableDataset
@@ -181,6 +183,10 @@ def _optimizer_step(
     return global_step
 
 
+def should_checkpoint(step, freq, is_main, save_path, hf_repo=None):
+    return bool(freq > 0 and step > 0 and step % freq == 0 and is_main and save_path and hf_repo is not None)
+
+
 def train_llm(
     model,
     train_dataloader,
@@ -203,9 +209,13 @@ def train_llm(
     amp_dtype=torch.float16,
     world_size=1,
     rank=0,
+    hf_repo=None,
+    checkpoint_freq=1000,
 ):
     if grad_accum_steps < 1:
         raise ValueError("grad_accum_steps musi być >= 1")
+
+    uploader = CheckpointUploader(hf_repo, token=os.environ.get("HF_TOKEN")) if hf_repo is not None else None
 
     is_main = rank == 0
     raw_model = model.module if isinstance(model, DDP) else model
@@ -250,15 +260,9 @@ def train_llm(
             optimizer.zero_grad(set_to_none=True)
             accum_counter = 0
 
-            print(f"[rank {rank}] starting epoch {epoch+1} loop", flush=True)
             for input_ids, target_ids in progress_bar:
-                print(
-                    f"[Rank {rank}] "
-                    f"batch shape: {input_ids.shape}"
-                    )
                 accum_counter += 1
                 tokens_seen += input_ids.numel() * world_size
-                print(f"[rank {rank}] got batch accum={accum_counter} step={global_step}", flush=True)
 
                 is_sync_step = (accum_counter % grad_accum_steps == 0)
                 sync_context = (
@@ -280,7 +284,6 @@ def train_llm(
                         scaled_loss.backward()
 
                 if is_sync_step:
-                    print(f"[rank {rank}] before opt step (current global_step={global_step})", flush=True)
                     global_step = _optimizer_step(
                         model=model,
                         optimizer=optimizer,
@@ -295,14 +298,11 @@ def train_llm(
                         track_lrs=track_lrs,
                         rank=rank,
                     )
-                    print(f"[rank {rank}] after opt step (new global_step={global_step})", flush=True)
 
                     if global_step % eval_freq == 0:
-                        print(f"[rank {rank}] entering eval_model at step={global_step}", flush=True)
                         train_loss, val_loss = eval_model(
                             train_dataloader, val_dataloader, model, device, eval_iter
                         )
-                        print(f"[rank {rank}] exiting eval_model at step={global_step}", flush=True)
 
                         if is_main:
                             lr = track_lrs[-1]
@@ -330,6 +330,9 @@ def train_llm(
                                 f"Valid perplexity: {torch.exp(torch.tensor(val_loss)):.3f}"
                             )
 
+                    if should_checkpoint(global_step, checkpoint_freq, is_main, save_path, hf_repo):
+                        uploader.save(raw_model, optimizer, scaler, global_step, epoch, save_path, push=True)
+                        uploader.wait()  # ensure the upload is complete before continuing
             if accum_counter % grad_accum_steps != 0:
                 print(
                     f"[Rank {rank}] dropping incomplete accumulation: "
@@ -343,8 +346,11 @@ def train_llm(
     finally:
         if is_main and mlflow_experiment_name:
             mlflow.end_run()
-        if is_main and save_path:
+        if is_main and save_path and uploader is None:
             torch.save(raw_model.state_dict(), save_path)
+        if is_main and save_path and uploader is not None:
+            uploader.save(raw_model, optimizer, scaler, global_step, epoch, save_path, push=True)
+            uploader.wait()  # ensure the upload is complete before exiting
 
     return track_train_loss, track_val_loss, track_tokens_seen, track_lrs
 

@@ -46,9 +46,16 @@ class IterableGPTDataset(IterableDataset):
         self.world_size = world_size
 
     def __iter__(self):
+        info = torch.utils.data.get_worker_info()
+        num_workers = info.num_workers if info is not None else 1
+        worker_id = info.id if info is not None else 0
+
+        total_shards = self.world_size * num_workers
+        shard_id = self.rank * num_workers + worker_id
+
         buffer = []
         for idx, item in enumerate(self.dataset):
-            if idx % self.world_size != self.rank:
+            if idx % total_shards != shard_id:
                 continue
             text = item["text"] + f" {self.eos_token} "
             buffer.extend(
@@ -65,7 +72,7 @@ class IterableGPTDataset(IterableDataset):
 def create_streaming_dataloader(
     dataset_name: str,
     max_length=256,
-    stride=128,
+    stride=256,
     batch_size=4,
     num_workers=0,
     train_set=True,
@@ -98,7 +105,7 @@ def create_streaming_dataloader(
 def create_dataloaderv1(
     txt,
     max_length=256,
-    stride=128,
+    stride=256,
     batch_size=4,
     shuffle=True,
     drop_last=True,

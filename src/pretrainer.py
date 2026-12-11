@@ -103,6 +103,8 @@ def main() -> None:
     try:
         is_ddp, rank, local_rank, world_size, device = init_distributed()
         is_main = rank == 0
+
+        setup_logging(rank=rank, log_file=f"pretrainer_rank{rank}.log")
         
         torch.manual_seed(args.seed + rank)
 

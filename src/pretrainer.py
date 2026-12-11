@@ -8,6 +8,8 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 import torch.distributed as dist
 from google.cloud import storage
 
+from utils import setup_logging
+
 sys.path.append(os.path.abspath(os.path.join(".")))
 
 load_dotenv()
@@ -85,6 +87,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    setup_logging(rank=0, log_file="pretrainer.log")
     args = parse_args()
     gpt_config_124m = {
         "vocab_size": args.vocab_size,

@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 import os
+import logging
 
 from src.text_generation import (
     generate_simple_text,
@@ -7,13 +8,17 @@ from src.text_generation import (
     tokens_ids_to_text,
 )
 from src.hf_conn import CheckpointUploader, load_checkpoint
+from src.utils import safe_call
 import tiktoken
 import torch
 from torch.utils.data import Dataset, DataLoader, IterableDataset
 from torch.nn.parallel import DistributedDataParallel as DDP
 from datasets import load_dataset
 from tqdm import tqdm
+from tqdm.contrib.logging import logging_redirect_tqdm
 import mlflow
+
+logger = logging.getLogger(__name__)
 
 class GPTDatasetV1(Dataset):
     def __init__(self, txt, tokenizer, max_length, stride):
@@ -161,10 +166,8 @@ def _optimizer_step(
     peak_lr: float,
     lr_increment: float,
     track_lrs: list,
-    rank: int = 0,
 ) -> int:
     global_step += 1
-    print(f"[rank {rank}] opt step {global_step}: before lr/unscale", flush=True)
     if global_step < warmup_steps:
         lr = initial_warmup + (global_step * lr_increment)
     else:
@@ -186,12 +189,11 @@ def _optimizer_step(
         optimizer.step()
 
     optimizer.zero_grad(set_to_none=True)
-    print(f"[rank {rank}] opt step {global_step}: after step", flush=True)
     return global_step
 
 
-def should_checkpoint(step, freq, is_main, save_path, hf_repo=None):
-    return bool(freq > 0 and step > 0 and step % freq == 0 and is_main and save_path and hf_repo is not None)
+def should_checkpoint(step, freq, is_main, save_path):
+    return bool(freq > 0 and step > 0 and step % freq == 0 and is_main and save_path)
 
 
 def train_llm(
@@ -203,8 +205,8 @@ def train_llm(
     device,
     start_context,
     tokenizer,
-    eval_iter=None,
-    eval_freq=10,
+    eval_iter=20,
+    eval_freq=100,
     warmup_steps=0,
     initial_warmup=0.0,
     peak_lr=0.001,
@@ -218,14 +220,16 @@ def train_llm(
     rank=0,
     hf_repo=None,
     checkpoint_freq=1000,
+    resume=False,
 ):
     if grad_accum_steps < 1:
         raise ValueError("grad_accum_steps musi być >= 1")
 
-    uploader = CheckpointUploader(hf_repo, token=os.environ.get("HF_TOKEN")) if hf_repo is not None else None
 
     is_main = rank == 0
     raw_model = model.module if isinstance(model, DDP) else model
+
+    uploader = CheckpointUploader(hf_repo, token=os.environ.get("HF_TOKEN")) if hf_repo is not None and is_main else None
 
     use_amp = amp and device.type in ("cuda", "cpu")
     use_scaler = use_amp and device.type == "cuda" and amp_dtype == torch.float16
@@ -235,7 +239,24 @@ def train_llm(
     tokens_seen = 0
     global_step = -1
     lr_increment = (peak_lr - initial_warmup) / warmup_steps if warmup_steps > 0 else 0.0
+    start_epoch = 0
 
+    if resume and hf_repo is not None:
+        state = load_checkpoint(
+            hf_repo, raw_model, optimizer, scaler, device,
+            token=os.environ.get("HF_TOKEN"),
+        )
+        if state is not None:
+            global_step = state["global_step"]
+            start_epoch = state["epoch"]
+            tokens_seen = state["tokens_seen"]
+            logger.info(
+                "Resumed from checkpoint: step=%d, epoch=%d, tokens_seen=%d",
+                global_step, start_epoch, tokens_seen,
+            )
+        else:
+            logger.info("No checkpoint found in %s, starting from scratch", hf_repo)
+    epoch = start_epoch  # Initialize epoch variable to avoid UnboundLocalError in the finally block
     try:
         if is_main and mlflow_experiment_name:
             mlflow.set_experiment(mlflow_experiment_name)
@@ -255,7 +276,7 @@ def train_llm(
                 }
             )
 
-        for epoch in range(num_epoch):
+        for epoch in range(start_epoch, num_epoch):
             progress_bar = tqdm(
                 train_dataloader,
                 desc=f"Epoch {epoch+1}/{num_epoch}",
@@ -266,98 +287,121 @@ def train_llm(
             model.train()
             optimizer.zero_grad(set_to_none=True)
             accum_counter = 0
+            with logging_redirect_tqdm():
+                for input_ids, target_ids in progress_bar:
+                    accum_counter += 1
+                    tokens_seen += input_ids.numel() * world_size
 
-            for input_ids, target_ids in progress_bar:
-                accum_counter += 1
-                tokens_seen += input_ids.numel() * world_size
-
-                is_sync_step = (accum_counter % grad_accum_steps == 0)
-                sync_context = (
-                    model.no_sync()
-                    if (isinstance(model, DDP) and not is_sync_step)
-                    else nullcontext()
-                )
-
-                with sync_context:
-                    with torch.amp.autocast(
-                        device_type=device.type, dtype=amp_dtype, enabled=use_amp
-                    ):
-                        loss = calc_loss_batch(input_ids, target_ids, model, device)
-                        scaled_loss = loss / grad_accum_steps
-
-                    if use_scaler:
-                        scaler.scale(scaled_loss).backward()
-                    else:
-                        scaled_loss.backward()
-
-                if is_sync_step:
-                    global_step = _optimizer_step(
-                        model=model,
-                        optimizer=optimizer,
-                        scaler=scaler,
-                        use_scaler=use_scaler,
-                        max_grad_norm=max_grad_norm,
-                        global_step=global_step,
-                        warmup_steps=warmup_steps,
-                        initial_warmup=initial_warmup,
-                        peak_lr=peak_lr,
-                        lr_increment=lr_increment,
-                        track_lrs=track_lrs,
-                        rank=rank,
+                    is_sync_step = (accum_counter % grad_accum_steps == 0)
+                    sync_context = (
+                        model.no_sync()
+                        if (isinstance(model, DDP) and not is_sync_step)
+                        else nullcontext()
                     )
 
-                    if global_step % eval_freq == 0:
-                        train_loss, val_loss = eval_model(
-                            train_dataloader, val_dataloader, model, device, eval_iter
+                    with sync_context:
+                        with torch.amp.autocast(
+                            device_type=device.type, dtype=amp_dtype, enabled=use_amp
+                        ):
+                            loss = calc_loss_batch(input_ids, target_ids, model, device)
+                            scaled_loss = loss / grad_accum_steps
+
+                        if use_scaler:
+                            scaler.scale(scaled_loss).backward()
+                        else:
+                            scaled_loss.backward()
+
+                    if is_sync_step:
+                        global_step = _optimizer_step(
+                            model=model,
+                            optimizer=optimizer,
+                            scaler=scaler,
+                            use_scaler=use_scaler,
+                            max_grad_norm=max_grad_norm,
+                            global_step=global_step,
+                            warmup_steps=warmup_steps,
+                            initial_warmup=initial_warmup,
+                            peak_lr=peak_lr,
+                            lr_increment=lr_increment,
+                            track_lrs=track_lrs,
                         )
 
-                        if is_main:
-                            lr = track_lrs[-1]
-                            if mlflow_experiment_name:
-                                mlflow.log_metrics(
-                                    {
-                                        "train_loss": train_loss,
-                                        "val_loss": val_loss,
-                                        "tokens_seen": tokens_seen,
-                                        "train_perplexity": torch.exp(
-                                            torch.tensor(train_loss)
-                                        ).item(),
-                                        "val_perplexity": torch.exp(
-                                            torch.tensor(val_loss)
-                                        ).item(),
-                                        "lr": lr,
-                                    },
-                                    step=global_step,
-                                )
-
-                            print(f"Epoch: {epoch+1}, step: {global_step:06d}, lr: {lr}")
-                            print(f"Train loss: {train_loss:.3f}, Valid loss: {val_loss:.3f}")
-                            print(
-                                f"Training perplexity: {torch.exp(torch.tensor(train_loss)):.3f}, "
-                                f"Valid perplexity: {torch.exp(torch.tensor(val_loss)):.3f}"
+                        if global_step % eval_freq == 0:
+                            train_loss, val_loss = eval_model(
+                                train_dataloader, val_dataloader, model, device, eval_iter
                             )
 
-                    if should_checkpoint(global_step, checkpoint_freq, is_main, save_path, hf_repo):
-                        uploader.save(raw_model, optimizer, scaler, global_step, epoch, save_path, push=True)
-                        uploader.wait()  # ensure the upload is complete before continuing
+                            if is_main:
+                                lr = track_lrs[-1]
+                                if mlflow_experiment_name:
+                                    mlflow.log_metrics(
+                                        {
+                                            "train_loss": train_loss,
+                                            "val_loss": val_loss,
+                                            "tokens_seen": tokens_seen,
+                                            "train_perplexity": torch.exp(
+                                                torch.tensor(train_loss)
+                                            ).item(),
+                                            "val_perplexity": torch.exp(
+                                                torch.tensor(val_loss)
+                                            ).item(),
+                                            "lr": lr,
+                                        },
+                                        step=global_step,
+                                    )
+                                track_train_loss.append(train_loss)
+                                track_val_loss.append(val_loss)
+                                track_tokens_seen.append(tokens_seen)
+
+                                logger.info(f"Epoch: {epoch+1}, step: {global_step:06d}, lr: {lr}")
+                                logger.info(f"Train loss: {train_loss:.3f}, Valid loss: {val_loss:.3f}")
+                                logger.info(
+                                    f"Training perplexity: {torch.exp(torch.tensor(train_loss)):.3f}, "
+                                    f"Valid perplexity: {torch.exp(torch.tensor(val_loss)):.3f}"
+                                )
+
+                        if should_checkpoint(global_step, checkpoint_freq, is_main, save_path):
+                            if uploader is not None:
+                                safe_call(
+                                    "checkpoint upload",
+                                    uploader.save,
+                                    raw_model, optimizer, scaler, global_step, epoch, save_path, tokens_seen,
+                                    push=True,
+                                )
+                            else:
+                                os.makedirs(save_path, exist_ok=True)
+                                torch.save(raw_model.state_dict(), os.path.join(save_path, "checkpoint.pt"))
             if accum_counter % grad_accum_steps != 0:
-                print(
-                    f"[Rank {rank}] dropping incomplete accumulation: "
-                    f"{accum_counter % grad_accum_steps} batches",
-                    flush=True
+                logger.warning(
+                    "Dropping incomplete accumulation: %d batches", accum_counter % grad_accum_steps
                 )
                 optimizer.zero_grad(set_to_none=True)
 
             if is_main:
                 generate_and_print_sample(raw_model, tokenizer, start_context, device)
     finally:
-        if is_main and mlflow_experiment_name:
-            mlflow.end_run()
-        if is_main and save_path and uploader is None:
-            torch.save(raw_model.state_dict(), save_path)
-        if is_main and save_path and uploader is not None:
-            uploader.save(raw_model, optimizer, scaler, global_step, epoch, save_path, push=True)
-            uploader.wait()  # ensure the upload is complete before exiting
+        if is_main:
+            if mlflow_experiment_name:
+                safe_call("mlflow.end_run", mlflow.end_run)
+
+            # global_step == -1 oznacza, że nie zrobiono ani jednego kroku optymalizatora
+            if save_path and global_step >= 0:
+                if uploader is not None:
+                    safe_call(
+                        "final checkpoint",
+                        uploader.save,
+                        raw_model, optimizer, scaler, global_step, epoch, save_path, tokens_seen,
+                        push=True,
+                    )
+                    safe_call("upload wait", uploader.wait)
+                else:
+                    os.makedirs(save_path, exist_ok=True)
+                    safe_call(
+                        "save weights",
+                        torch.save,
+                        raw_model.state_dict(),
+                        os.path.join(save_path, "model.pt"),
+                    )
 
     return track_train_loss, track_val_loss, track_tokens_seen, track_lrs
 
@@ -382,5 +426,5 @@ def generate_and_print_sample(model, tokenizer, start_context, device):
     with torch.no_grad():
         output = generate_simple_text(model, input_tokens, 50, context_length)
     decoded_output = tokens_ids_to_text(output, tokenizer)
-    print(decoded_output.replace("\n", " "))
+    logger.info(decoded_output.replace("\n", " "))
     model.train()

@@ -9,12 +9,12 @@ class CheckpointUploader:
         self.api.create_repo(repo_id, private=True, exist_ok=True)
 
     def wait(self):
-        if self.future is not None:
-            self.future.result()
-            self.future = None
+        fut, self.future = self.future, None
+        if fut is not None:
+            fut.result()
 
     def save(self, raw_model, optimizer, scaler, global_step, epoch,
-             save_dir, push=True):
+             save_dir, tokens_seen, push=True):
         os.makedirs(save_dir, exist_ok=True)
         self.wait()  # poprzedni upload musi się skończyć przed nadpisaniem pliku
 
@@ -27,6 +27,7 @@ class CheckpointUploader:
                 "scaler": scaler.state_dict(),
                 "global_step": global_step,
                 "epoch": epoch,
+                "tokens_seen": tokens_seen,
             },
             tmp,
         )
@@ -48,4 +49,4 @@ def load_checkpoint(repo_id, raw_model, optimizer, scaler, device, token=None):
     raw_model.load_state_dict(ckpt["model"])
     optimizer.load_state_dict(ckpt["optimizer"])
     scaler.load_state_dict(ckpt["scaler"])
-    return ckpt["global_step"], ckpt["epoch"]
+    return ckpt["global_step"], ckpt["epoch"], ckpt["tokens_seen"]

@@ -18,7 +18,7 @@ from src.ddp_utils import cleanup_distributed, init_distributed
 from src.gpt import GPTModel
 from src.pretraining import create_streaming_dataloader, train_llm
 
-DEFAULT_MODEL_SAVE_PATH = "data/models/tinystories_model.pth"
+DEFAULT_MODEL_SAVE_PATH = "data/models/tinystories_pretrained"
 DEFAULT_START_CONTEXT = "Every effort moves you"
 DEFAULT_DATASET_NAME = "roneneldan/TinyStories"
 DEFAULT_EXPERIMENT_NAME = "pretrain_tinystories"
@@ -47,7 +47,7 @@ def parse_args() -> argparse.Namespace:
 
     # Model parameters
     parser.add_argument("--vocab-size", type=int, default=50257)
-    parser.add_argument("--context-length", type=int, default=256)
+    parser.add_argument("--context-length", type=int, default=512)
     parser.add_argument("--emb-dim", type=int, default=768)
     parser.add_argument("--n-heads", type=int, default=12)
     parser.add_argument("--n-layers", type=int, default=12)
@@ -59,7 +59,7 @@ def parse_args() -> argparse.Namespace:
 
     # Data and dataloader
     parser.add_argument("--dataset-name", type=str, default=DEFAULT_DATASET_NAME)
-    parser.add_argument("--max-length", type=int, default=256)
+    parser.add_argument("--max-length", type=int, default=512)
     parser.add_argument("--stride", type=int, default=512)
     parser.add_argument("--batch-size", type=int, default=16)
 
@@ -82,12 +82,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mlflow-experiment-name", type=str, default=DEFAULT_EXPERIMENT_NAME)
     parser.add_argument("--gcs-output-uri", type=str, default=None)
     parser.add_argument("--hf-repo", type=str, default=None)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--checkpoint-freq", type=int, default=1000)
 
     return parser.parse_args()
 
 
 def main() -> None:
-    setup_logging(rank=0, log_file="pretrainer.log")
     args = parse_args()
     gpt_config_124m = {
         "vocab_size": args.vocab_size,
@@ -100,6 +101,9 @@ def main() -> None:
         "drop_rate_shortcut": args.drop_rate_shortcut,
         "drop_rate_embedding": args.drop_rate_embedding,
     }
+    if args.max_length > args.context_length:
+        raise ValueError("--max-length nie może być większe niż --context-length")
+    is_ddp = False
     try:
         is_ddp, rank, local_rank, world_size, device = init_distributed()
         is_main = rank == 0
@@ -159,14 +163,16 @@ def main() -> None:
             max_grad_norm=args.max_grad_norm,
             world_size=world_size,
             rank=rank,
-            hf_repo=args.hf_repo if is_main else None,
+            hf_repo=args.hf_repo,
+            resume=args.resume,
+            checkpoint_freq=args.checkpoint_freq,
         )
 
         if is_ddp:
             dist.barrier()  # Synchronize all processes before cleanup
 
         if is_main and args.gcs_output_uri:
-            upload_to_gcs(args.save_path, args.gcs_output_uri)
+            upload_to_gcs(os.path.join(args.save_path, "checkpoint.pt"), args.gcs_output_uri)
     finally:
         cleanup_distributed(is_ddp)
 
